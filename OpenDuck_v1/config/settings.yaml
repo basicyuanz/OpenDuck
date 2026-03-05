@@ -1,0 +1,46 @@
+# Personal Agent Configuration
+# NOTE: Sensitive values should be stored in config/local.yaml or environment variables
+# Do NOT commit sensitive values to version control
+
+# Telegram Bot Configuration
+telegram:
+  bot_token: "YOUR BOT TOKEN"  # Get from @BotFather, put in local.yaml or env var
+  chat_id: "YOUR CHAT ID"      # Get from @userinfobot
+
+# LLM Configuration
+llm:
+  api_key: "YOUR API KEY"  # Put in local.yaml or env var API_KEY
+  api_base: "YOUR API BASE"  #  API endpoint
+  model: "YOUR MODEL NAME"  # e.g., gpt-4, gpt-3.5-turbo
+  temperature: 0.7
+  max_tokens: 2000
+
+# Storage Configuration
+storage:
+  base_path: "./memory/storage"
+
+# Scheduler Configuration
+scheduler:
+  check_interval_minutes: 1
+  default_notify_window_minutes: 2
+
+# Proactive Greeting Configuration
+proactive_greeting:
+  enabled: true
+  inactivity_minutes: 5       # Wait 5 minutes after user message before starting timer
+  greeting_delay_min_minutes: 30  # Minimum delay after inactivity before greeting
+  greeting_delay_max_minutes: 120 # Maximum delay (2 hours)
+  quiet_hours_start: 0        # Quiet hours start (0:00)
+  quiet_hours_end: 8         # Quiet hours end (8:00)
+
+# Logging Configuration
+logging:
+  level: "WARNING"  # Reduce output: DEBUG, INFO, WARNING, ERROR
+  file: "./logs/system.log"
+  health_file: "./logs/health.log"
+
+# System Configuration
+system:
+  persona_name: "Personal Assistant"
+  startup_greeting: "Hello! I'm your personal assistant."
+  daily_reflection_time: "18:00"  # HH:MM format

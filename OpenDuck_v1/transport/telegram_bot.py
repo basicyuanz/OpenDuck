@@ -1,0 +1,254 @@
+"""
+transport/telegram_bot.py - Telegram bot module.
+
+This module handles Telegram bot communication.
+"""
+
+import asyncio
+import logging
+from datetime import datetime
+from typing import Any, Dict, Optional
+from threading import Thread
+
+from core.types import Event, EventType
+
+logger = logging.getLogger(__name__)
+
+
+class TelegramBot:
+    """
+    Telegram bot for receiving and sending messages.
+    """
+
+    def __init__(self, event_loop, config: Dict[str, Any]):
+        """
+        Initialize Telegram bot.
+
+        Args:
+            event_loop: Event loop for dispatching events
+            config: Bot configuration
+        """
+        self.event_loop = event_loop
+        self.config = config
+        self.bot_token = config.get("bot_token", "")
+        self.chat_id = config.get("chat_id", "")
+        self._bot = None
+        self._running = False
+        self._polling_thread = None
+        self._last_update_id = 0
+
+    def initialize(self) -> bool:
+        """
+        Initialize the bot.
+
+        Returns:
+            True if successful
+        """
+        if not self.bot_token:
+            logger.warning("No bot token configured")
+            return False
+
+        try:
+            from telegram import Bot
+            from telegram.error import TelegramError
+
+            # Create bot instance (sync wrapper)
+            self._bot = Bot(token=self.bot_token)
+
+            # Test connection
+            asyncio.run(self._test_connection())
+
+            self._running = True
+            logger.info("Telegram bot initialized")
+            return True
+
+        except ImportError:
+            logger.warning("python-telegram-bot not installed")
+            return False
+        except Exception as e:
+            logger.error(f"Error initializing bot: {e}")
+            return False
+
+    async def _test_connection(self) -> None:
+        """Test bot connection."""
+        me = await self._bot.get_me()
+        logger.info(f"Bot connected: @{me.username}")
+
+    def start_polling(self) -> None:
+        """Start polling for messages in background thread."""
+        if not self._running:
+            logger.warning("Bot not initialized")
+            return
+
+        logger.info("Starting message polling...")
+
+        # Start polling in background thread
+        self._polling_thread = Thread(target=self._polling_loop, daemon=True)
+        self._polling_thread.start()
+
+    def _polling_loop(self) -> None:
+        """Polling loop to receive messages."""
+        import time
+
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        while self._running:
+            try:
+                loop.run_until_complete(self._fetch_updates())
+            except Exception as e:
+                logger.debug(f"Polling: {e}")
+
+            time.sleep(1)
+
+        loop.close()
+
+    async def _fetch_updates(self) -> None:
+        """Fetch updates from Telegram."""
+        try:
+            from telegram import Bot
+            bot = Bot(token=self.bot_token)
+
+            updates = await bot.get_updates(
+                timeout=10,
+                offset=self._last_update_id + 1
+            )
+
+            for update in updates:
+                if update.message and update.message.text:
+                    self.handle_message({
+                        "text": update.message.text,
+                        "from": {"id": update.message.from_user.id if update.message.from_user else 0},
+                        "chat": {"id": update.message.chat.id}
+                    })
+
+                self._last_update_id = update.update_id
+
+        except Exception as e:
+            logger.debug(f"Fetch updates: {e}")
+
+    def handle_message(self, message_data: Dict[str, Any]) -> None:
+        """
+        Handle incoming message.
+
+        Args:
+            message_data: Message data from Telegram
+        """
+        try:
+            # Extract message info
+            message_text = message_data.get("text", "")
+            user_id = message_data.get("from", {}).get("id", "unknown")
+            chat_id = message_data.get("chat", {}).get("id", "unknown")
+
+            logger.info(f"Received message from {user_id}: {message_text[:50]}...")
+
+            # Create event
+            event = Event(
+                type=EventType.USER_MESSAGE,
+                timestamp=datetime.now(),
+                payload={
+                    "message": message_text,
+                    "user_id": str(user_id),
+                    "chat_id": str(chat_id)
+                }
+            )
+
+            # Enqueue event
+            self.event_loop.enqueue_event(event)
+
+        except Exception as e:
+            logger.error(f"Error handling message: {e}", exc_info=True)
+
+    def send_message(self, text: str, chat_id: Optional[str] = None) -> bool:
+        """
+        Send a message to the user.
+
+        Args:
+            text: Message text
+            chat_id: Optional chat ID override
+
+        Returns:
+            True if sent successfully
+        """
+        target_chat_id = chat_id or self.chat_id
+
+        if not target_chat_id:
+            logger.warning("No chat ID configured")
+            return False
+
+        try:
+            if self._bot:
+                # Run async send in sync context
+                asyncio.run(self._async_send_message(target_chat_id, text))
+                logger.info(f"Sent message to {target_chat_id}")
+                return True
+            else:
+                logger.info(f"[Mock] Would send: {text[:100]}...")
+                return True
+
+        except Exception as e:
+            logger.error(f"Error sending message: {e}", exc_info=True)
+            return False
+
+    async def _async_send_message(self, chat_id: str, text: str) -> None:
+        """Async helper to send message."""
+        from telegram import Bot
+        bot = Bot(token=self.bot_token)
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode="Markdown"
+        )
+
+    def stop(self) -> None:
+        """Stop the bot."""
+        self._running = False
+        logger.info("Telegram bot stopped")
+
+    def is_running(self) -> bool:
+        """
+        Check if bot is running.
+
+        Returns:
+            True if running
+        """
+        return self._running
+
+
+class TelegramBotHandler:
+    """
+    Handler for telegram updates (webhook compatible).
+    """
+
+    def __init__(self, telegram_bot: TelegramBot):
+        """
+        Initialize handler.
+
+        Args:
+            telegram_bot: Telegram bot instance
+        """
+        self.bot = telegram_bot
+
+    def handle_update(self, update: Dict[str, Any]) -> None:
+        """
+        Handle a Telegram update.
+
+        Args:
+            update: Telegram update dictionary
+        """
+        if "message" in update:
+            self.bot.handle_message(update["message"])
+        elif "edited_message" in update:
+            logger.debug("Ignoring edited message")
+        elif "callback_query" in update:
+            self._handle_callback(update["callback_query"])
+
+    def _handle_callback(self, callback: Dict[str, Any]) -> None:
+        """
+        Handle callback query.
+
+        Args:
+            callback: Callback query data
+        """
+        callback_data = callback.get("data", "")
+        logger.info(f"Received callback: {callback_data}")
