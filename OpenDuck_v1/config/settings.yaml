@@ -4,14 +4,14 @@
 
 # Telegram Bot Configuration
 telegram:
-  bot_token: "YOUR BOT TOKEN"  # Get from @BotFather, put in local.yaml or env var
-  chat_id: "YOUR CHAT ID"      # Get from @userinfobot
+  bot_token: "Your_Bot_Token"  # Get from @BotFather, put in local.yaml or env var
+  chat_id: "Your_Chat_ID"      # Get from @userinfobot
 
 # LLM Configuration
 llm:
-  api_key: "YOUR API KEY"  # Put in local.yaml or env var API_KEY
-  api_base: "YOUR API BASE"  #  API endpoint
-  model: "YOUR MODEL NAME"  # e.g., gpt-4, gpt-3.5-turbo
+  api_key: "Your_API_Key"  # Put in local.yaml or env var API_KEY
+  api_base: "Your_API_Base"  #  API endpoint
+  model: "Your_Model"  # e.g., gpt-4, gpt-3.5-turbo
   temperature: 0.7
   max_tokens: 2000
 

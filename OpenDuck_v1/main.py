@@ -708,13 +708,17 @@ Minute: {current_minute}
 
 def main():
     """Main entry point."""
+    project_dir = Path(__file__).parent
+
     # Determine config path
-    config_path = "config/settings.yaml"
+    config_path = project_dir / "config/settings.yaml"
     if len(sys.argv) > 1:
-        config_path = sys.argv[1]
+        config_path = Path(sys.argv[1])
+        if not config_path.is_absolute():
+            config_path = project_dir / config_path
 
     # Create and start agent
-    agent = PersonalAgent(config_path)
+    agent = PersonalAgent(str(config_path))
 
     # Check if running in interactive mode
     if len(sys.argv) > 2 and sys.argv[2] == "--interactive":
