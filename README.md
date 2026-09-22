@@ -1,217 +1,33 @@
-# OpenDuck - Personal AI Agent 🦆
+# OpenDuck V3.1 🦆
 
-OpenDuck is a **Telegram-based personal AI agent** designed to be more than just a chatbot.
+OpenDuck is a lightweight personal AI agent for Telegram or Feishu. It combines conversation, local memory, reminders, proactive greetings, and daily reflection.
 
-Instead of a simple question–answer bot, OpenDuck aims to become a **long-term personal AI companion** that can remember conversations, manage schedules, initiate interactions, and reflect on daily conversations.
+V3.1 adds Feishu private-chat support, current DeepSeek API configuration, and fixes for message authorization, startup failures, and reminder delivery. The public release uses generic prompt templates and contains no personal profile, chat history, API key, app secret, or private persona.
 
-The design philosophy is simple:
-
-- Easy to deploy
-- Lightweight to run
-- Persistent memory
-- Long-term interaction
-- Highly extensible
-
-If you want an **AI assistant that feels personal and persistent**, OpenDuck is built for that purpose.
-
----
-
-# Features
-
-### 🦆 Telegram Chat Interface
-Interact with your AI assistant directly through Telegram.
-
-### 📅 Smart Scheduling
-Set reminders and OpenDuck will notify you before the scheduled time.
-
-### 💬 Proactive Conversation
-OpenDuck can initiate conversations based on your activity patterns.
-
-### 🧠 Memory System
-Supports **short-term and long-term memory**, allowing the AI to gradually learn about the user.
-
-### 📘 Daily Reflection
-Automatically generates a summary of daily conversations.
-
-### ⚙ System Lifecycle
-Tracks startup/shutdown time and gracefully handles interruptions.
-
----
-
-# Project Structure
-
-```
-OpenDuck_v1/
-
-├── agent/                  # AI agent core modules
-│   ├── brain.py
-│   ├── cognition.py
-│   ├── guardian.py
-│   ├── planner.py
-│   └── reflection.py
-│
-├── core/                   # Core runtime system
-│   ├── event_loop.py
-│   ├── event_router.py
-│   ├── scheduler_engine.py
-│
-├── llm/                    # LLM client
-├── memory/                 # Memory system
-├── transport/              # Communication layer (Telegram)
-├── prompts/                # Prompt templates
-├── config/                 # Configuration files
-│
-└── main.py                 # Application entry point
-```
-
----
-
-# Requirements
-
-- Python **3.8+**
-- Telegram account
-- LLM API (OpenAI / OpenRouter / custom endpoint)
-
----
-
-# Quick Start (Run in 5 Minutes)
-
-### 1 Install dependencies
+## Quick start
 
 ```bash
-pip install PyYAML python-telegram-bot
+cd OpenDuck_v1
+python3.10 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+cp config/local.example.yaml config/local.yaml
+# Fill in credentials locally, then run:
+.venv/bin/python main.py
 ```
 
----
+Choose either Telegram or Feishu in `config/local.yaml`. Feishu uses a WebSocket connection and a private-chat pairing code; Telegram uses a BotFather token and numeric chat/user IDs. DeepSeek is configured with `https://api.deepseek.com` and `deepseek-flash` by default. See the [full setup guide](OpenDuck_v1/README.md) for examples and requirements.
 
-### 2 Create a Telegram Bot
+## Privacy
 
-Open Telegram and search for:
+Never commit `config/local.yaml`, `.env`, `prompts/private/`, `prompts/user_profile.md`, `memory/storage/`, or `logs/`. These paths are ignored by Git. Customize your persona by copying a public prompt into `prompts/private/`; the private copy overrides the generic template without being tracked.
 
-```
-@BotFather
-```
+If credentials were ever published in an earlier commit, rotate them. Removing a file in a new commit does not erase it from Git history.
 
-Then run:
+## Tests
 
-```
-/start
-/newbot
+```bash
+cd OpenDuck_v1
+.venv/bin/python -m unittest discover -s tests -v
 ```
 
-You will receive a:
-
-```
-BOT TOKEN
-```
-
----
-
-### 3 Get your Chat ID
-
-Search for:
-
-```
-@userinfobot
-```
-
-Send a message and you will receive your:
-
-```
-chat_id
-```
-
----
-
-### 4 Configure settings.yaml
-
-Edit:
-
-```
-config/settings.yaml
-```
-
-Example configuration:
-
-```yaml
-telegram:
-  bot_token: "YOUR BOT TOKEN"
-  chat_id: "YOUR CHAT ID"
-
-llm:
-  api_key: "YOUR API KEY"
-  api_base: "YOUR API BASE"
-  model: "YOUR MODEL NAME"
-
-storage:
-  base_path: "./memory/storage"
-```
-
----
-
-### 5 Start OpenDuck
-
-```
-python main.py
-```
-
-After startup, you can chat with OpenDuck directly in Telegram.
-
----
-
-# Dependencies
-
-## Python Standard Library
-
-| Module | Purpose |
-|------|------|
-| asyncio | asynchronous runtime |
-| json | JSON handling |
-| logging | logging system |
-| os / sys | system operations |
-| threading / queue | concurrency |
-| datetime / time / uuid | time and ID |
-| dataclasses / typing | type system |
-| pathlib | file paths |
-| re / random | regex / random |
-
----
-
-## Third-party Packages
-
-| Package | Version | Purpose |
-|------|------|------|
-| PyYAML | ≥ 6.0.3 | configuration parsing |
-| python-telegram-bot | ≥ 22.6 | Telegram bot API |
-
----
-
-# Project Vision
-
-OpenDuck aims to explore what a **personal AI agent** could look like.
-
-Not a complex framework, but a **simple, persistent AI companion** that can grow with the user.
-
-Future ideas include:
-
-- improved long-term memory
-- multi-platform support (Discord / WeChat)
-- plugin system
-- web interface
-- smarter proactive interaction
-
----
-
-# License
-
-MIT License
-
-Contributions are welcome.
-
-Feel free to:
-
-- open Issues
-- submit Pull Requests
-- fork the project
-
-Let's explore the future of **personal AI agents** together 🦆
+The agent uses local JSON storage. For production use, note that a process crash between sending a reminder and saving its delivery acknowledgement can cause a duplicate reminder. A transactional outbox is planned for a later release.

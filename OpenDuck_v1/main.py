@@ -38,7 +38,10 @@ from memory.memory_manager import MemoryManager
 from memory.short_term import ShortTermMemory
 from memory.summarizer import Summarizer
 from transport.message_formatter import MessageFormatter
+from transport.feishu_bot import FeishuBot
 from transport.telegram_bot import TelegramBot, TelegramBotHandler
+
+logger = logging.getLogger(__name__)
 
 
 class PersonalAgent:
@@ -53,17 +56,17 @@ class PersonalAgent:
         Args:
             config_path: Path to configuration file
         """
-        # Setup basic logging first
-        self._setup_logging()
-
-        # Load configuration (after logging is set up)
+        # Load configuration before constructing runtime components.
         self.config = self._load_config(config_path)
+        self._validate_config()
 
-        # Re-setup logging with config
+        # Configure logging once with the resolved settings.
         self._setup_logging()
 
         # Initialize storage path
         self.storage_path = Path(self.config.get("storage", {}).get("base_path", "./memory/storage"))
+        if not self.storage_path.is_absolute():
+            self.storage_path = Path(__file__).parent / self.storage_path
         self.storage_path.mkdir(parents=True, exist_ok=True)
 
         # Initialize storage files
@@ -97,11 +100,15 @@ class PersonalAgent:
         )
 
         # Initialize LLM
-        llm_config = self.config.get("llm", {})
+        llm_config = dict(self.config.get("llm", {}))
+        health_file = Path(self.config.get("logging", {}).get("health_file", "./logs/health.log"))
+        if not health_file.is_absolute():
+            health_file = Path(__file__).parent / health_file
+        llm_config["health_log_path"] = str(health_file)
         self.llm_client = LLMClient(llm_config)
 
         # Initialize other modules
-        self.prompt_loader = PromptLoader("prompts")
+        self.prompt_loader = PromptLoader(str(Path(__file__).parent / "prompts"))
         self.schema_validator = SchemaValidator()
         self.message_formatter = MessageFormatter()
 
@@ -145,7 +152,8 @@ class PersonalAgent:
         self.reflection = Reflection(
             str(self.storage_path),
             self.memory_manager,
-            self.llm_client
+            self.llm_client,
+            self.scheduler_engine
         )
 
         # Initialize summarizer
@@ -154,9 +162,15 @@ class PersonalAgent:
             self.llm_client
         )
 
-        # Initialize Telegram bot
-        telegram_config = self.config.get("telegram", {})
-        self.telegram_bot = TelegramBot(self.event_loop, telegram_config)
+        # Both transports expose the same receive/send lifecycle. Keep the
+        # existing attribute for compatibility with the other agent handlers.
+        self.channel_name = self.config.get("channel", "telegram")
+        if self.channel_name == "feishu":
+            feishu_config = dict(self.config.get("feishu", {}))
+            feishu_config["pairing_path"] = str(self.storage_path / "feishu_owner.json")
+            self.telegram_bot = FeishuBot(self.event_loop, feishu_config)
+        else:
+            self.telegram_bot = TelegramBot(self.event_loop, self.config.get("telegram", {}))
 
         # Setup event handlers
         self._setup_event_handlers()
@@ -170,43 +184,107 @@ class PersonalAgent:
         """Load configuration from YAML files and environment variables."""
         import os
 
+        config_path = Path(config_path)
+        if not config_path.is_absolute():
+            config_path = Path(__file__).parent / config_path
+
         # Load base config
         config = {}
         try:
             with open(config_path, 'r', encoding='utf-8') as f:
                 config = yaml.safe_load(f) or {}
+                if not isinstance(config, dict):
+                    raise ValueError("Base configuration must be a YAML object")
             logger.info(f"Loaded configuration from {config_path}")
-        except FileNotFoundError:
-            logger.warning(f"Config file not found: {config_path}, using defaults")
-            config = self._get_default_config()
+        except FileNotFoundError as e:
+            raise ValueError(f"Config file not found: {config_path}") from e
         except Exception as e:
-            logger.error(f"Error loading config: {e}")
-            config = self._get_default_config()
+            raise ValueError(f"Could not load config: {config_path}") from e
 
         # Try to load local config (contains sensitive values)
         local_config_path = str(Path(config_path).parent / "local.yaml")
         try:
             with open(local_config_path, 'r', encoding='utf-8') as f:
                 local_config = yaml.safe_load(f) or {}
+                if not isinstance(local_config, dict):
+                    raise ValueError("Local configuration must be a YAML object")
                 # Merge local config into base config
-                for key in ['telegram', 'llm']:
-                    if key in local_config and key in config:
-                        config[key].update(local_config[key])
+                for key in ['telegram', 'feishu', 'llm']:
+                    if key in local_config:
+                        if not isinstance(local_config[key], dict):
+                            raise ValueError(f"local {key} must be a YAML object")
+                        config.setdefault(key, {}).update(local_config[key])
+                if 'channel' in local_config:
+                    config['channel'] = local_config['channel']
                 logger.info(f"Loaded local configuration from {local_config_path}")
         except FileNotFoundError:
             pass  # No local config, that's fine
         except Exception as e:
-            logger.warning(f"Error loading local config: {e}")
+            raise ValueError(f"Could not load local config: {local_config_path}") from e
 
         # Override with environment variables if present
         if os.getenv("TELEGRAM_BOT_TOKEN"):
             config.setdefault("telegram", {})["bot_token"] = os.getenv("TELEGRAM_BOT_TOKEN")
         if os.getenv("TELEGRAM_CHAT_ID"):
             config.setdefault("telegram", {})["chat_id"] = os.getenv("TELEGRAM_CHAT_ID")
+        if os.getenv("TELEGRAM_OWNER_USER_ID"):
+            config.setdefault("telegram", {})["owner_user_id"] = os.getenv("TELEGRAM_OWNER_USER_ID")
+        if os.getenv("OPENAI_API_KEY"):
+            config.setdefault("llm", {})["api_key"] = os.getenv("OPENAI_API_KEY")
         if os.getenv("MINIMAX_API_KEY"):
             config.setdefault("llm", {})["api_key"] = os.getenv("MINIMAX_API_KEY")
+        if os.getenv("DEEPSEEK_API_KEY"):
+            config.setdefault("llm", {})["api_key"] = os.getenv("DEEPSEEK_API_KEY")
+        if os.getenv("FEISHU_APP_ID"):
+            config.setdefault("feishu", {})["app_id"] = os.getenv("FEISHU_APP_ID")
+        if os.getenv("FEISHU_APP_SECRET"):
+            config.setdefault("feishu", {})["app_secret"] = os.getenv("FEISHU_APP_SECRET")
+        if os.getenv("FEISHU_OWNER_USER_ID"):
+            config.setdefault("feishu", {})["owner_user_id"] = os.getenv("FEISHU_OWNER_USER_ID")
 
         return config
+
+    def _validate_config(self) -> None:
+        """Reject placeholder or missing credentials before starting background work."""
+        channel = self.config.get("channel", "telegram")
+        if channel not in ("telegram", "feishu"):
+            raise ValueError("channel must be telegram or feishu")
+        telegram = self.config.get("telegram", {})
+        llm = self.config.get("llm", {})
+        if channel == "telegram":
+            chat_id = str(telegram.get("chat_id", ""))
+            owner_id = str(telegram.get("owner_user_id") or chat_id)
+            token = telegram.get("bot_token")
+            if not chat_id.lstrip("-").isdigit() or not owner_id.isdigit():
+                raise ValueError("Configure numeric telegram.chat_id and telegram.owner_user_id")
+            if not isinstance(token, str) or not token.strip() or token.startswith(("Your_", "REPLACE_WITH")):
+                raise ValueError("Configure telegram.bot_token")
+        else:
+            feishu = self.config.get("feishu", {})
+            if not str(feishu.get("app_id", "")).startswith("cli_"):
+                raise ValueError("Configure feishu.app_id")
+            for field in ("app_secret",):
+                value = feishu.get(field)
+                if not isinstance(value, str) or not value.strip() or value.startswith(("Your_", "REPLACE_WITH")):
+                    raise ValueError(f"Configure feishu.{field}")
+            if not feishu.get("owner_user_id") and not feishu.get("pairing_code"):
+                raise ValueError("Configure feishu.owner_user_id or feishu.pairing_code")
+            try:
+                import lark_channel  # noqa: F401
+            except ImportError as e:
+                raise RuntimeError("Install lark-channel-sdk for Feishu") from e
+        for field in ("api_key", "api_base", "model"):
+            value = llm.get(field)
+            if not isinstance(value, str) or not value.strip() or value.startswith(("Your_", "REPLACE_WITH")):
+                raise ValueError(f"Configure llm.{field}")
+        if not str(llm["api_base"]).startswith("https://"):
+            raise ValueError("llm.api_base must use HTTPS")
+        if "example.com" in str(llm["api_base"]):
+            raise ValueError("Configure a real llm.api_base")
+        try:
+            import requests  # noqa: F401 - required by the LLM client
+        except ImportError as e:
+            raise RuntimeError("Install project dependencies from requirements.txt") from e
 
     def _get_default_config(self) -> Dict[str, Any]:
         """Get default configuration (no sensitive values)."""
@@ -245,8 +323,10 @@ class PersonalAgent:
             log_level = "WARNING"
             log_file = "./logs/system.log"
 
-        # Create logs directory
-        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+        log_file = Path(log_file)
+        if not log_file.is_absolute():
+            log_file = Path(__file__).parent / log_file
+        log_file.parent.mkdir(parents=True, exist_ok=True)
 
         # Configure logging
         logging.basicConfig(
@@ -264,8 +344,6 @@ class PersonalAgent:
         logging.getLogger("httpcore").setLevel(logging.WARNING)
         logging.getLogger("urllib3").setLevel(logging.WARNING)
 
-        global logger
-        logger = logging.getLogger(__name__)
 
     def _initialize_storage_files(self) -> None:
         """Initialize storage files if they don't exist."""
@@ -284,7 +362,7 @@ class PersonalAgent:
             if not filepath.exists():
                 if filename.endswith(".json"):
                     with open(filepath, 'w', encoding='utf-8') as f:
-                        json.dump({}, f)
+                        json.dump([] if filename in {"daily_summaries.json", "weekly_summaries.json", "long_memory.json"} else {}, f)
                 elif filename.endswith(".jsonl"):
                     filepath.touch()
                 logger.info(f"Created storage file: {filepath}")
@@ -324,49 +402,72 @@ class PersonalAgent:
 
     def start(self) -> None:
         """Start the Personal Agent."""
+        if self._running:
+            return
         print("=" * 50)
         print("Personal Agent 启动中...")
         print("=" * 50)
 
-        # Start event loop
-        self.event_loop.start()
-        print("[✓] 事件循环已启动")
+        if not self.telegram_bot.initialize():
+            raise RuntimeError(f"{self.channel_name} transport could not initialize")
 
-        # Start scheduler
-        self.scheduler_engine.start()
-        print("[✓] 调度引擎已启动")
+        try:
+            # Validate persisted data before any worker is allowed to run.
+            self.scheduler_engine.load_tasks()
+            self.long_term_memory.get_all_memories()
+            self.reflection._load_daily_summaries()
+            self.reflection._load_weekly_summaries()
 
-        # Start proactive greeting engine
-        self.proactive_greeting_engine.start()
-        print("[✓] 主动问候引擎已启动")
+            # Start event loop
+            self.event_loop.start()
+            print("[✓] 事件循环已启动")
 
-        # Start daily memory manager (handles midnight archiving)
-        self.daily_memory_manager.start()
-        print("[✓] 每日记忆管理器已启动")
+            # Start scheduler
+            self.scheduler_engine.start()
+            print("[✓] 调度引擎已启动")
 
-        # Start system (resume logic)
-        self.system_lifecycle.start_system()
+            # Start proactive greeting engine
+            self.proactive_greeting_engine.start()
+            print("[✓] 主动问候引擎已启动")
 
-        # Initialize telegram bot
-        self.telegram_bot.initialize()
-        self.telegram_bot.start_polling()
-        print("[✓] Telegram Bot 已启动")
+            # Start daily memory manager (handles midnight archiving)
+            self.daily_memory_manager.start()
+            print("[✓] 每日记忆管理器已启动")
 
-        self._running = True
+            # Start system (resume logic)
+            self.system_lifecycle.start_system()
 
-        # Send startup message
-        startup_info = self.system_lifecycle.get_runtime_state()
-        greeting = self.config.get("system", {}).get("startup_greeting", "嘎嘎，我又回来啦！")
-        self.telegram_bot.send_message(greeting)
+            if not self.telegram_bot.start_polling():
+                raise RuntimeError(f"{self.channel_name} message connection did not start")
+            print(f"[✓] {self.channel_name} Bot 已启动")
 
-        if startup_info.startup_count > 1:
-            if startup_info.last_shutdown_time:
+            self._running = True
+
+            # Send startup message
+            startup_info = self.system_lifecycle.get_runtime_state()
+            greeting = self.config.get("system", {}).get("startup_greeting", "Hello! OpenDuck is ready.")
+            if self.channel_name == "feishu" and not self.telegram_bot.is_paired():
+                logger.info("Feishu is awaiting owner pairing; skipping startup greeting")
+            elif not self.telegram_bot.send_message(greeting):
+                if self.channel_name == "telegram":
+                    raise RuntimeError("Could not deliver Telegram startup message")
+                logger.warning("Could not deliver Feishu startup message; awaiting an inbound private chat")
+
+            if startup_info.startup_count > 1 and startup_info.last_shutdown_time:
                 last_time = startup_info.last_shutdown_time.strftime("%Y-%m-%d %H:%M")
                 self.telegram_bot.send_message(f"Welcome back! Last session ended at {last_time}")
 
-        print("=" * 50)
-        print(" Personal Agent 运行中 (按 Ctrl+C 停止)")
-        print("=" * 50)
+            print("=" * 50)
+            print(" Personal Agent 运行中 (按 Ctrl+C 停止)")
+            print("=" * 50)
+        except Exception:
+            self.telegram_bot.stop()
+            self.daily_memory_manager.stop()
+            self.proactive_greeting_engine.stop()
+            self.scheduler_engine.stop()
+            self.event_loop.stop()
+            self._running = False
+            raise
 
     def stop(self) -> None:
         """Stop the Personal Agent."""
@@ -443,7 +544,7 @@ class PersonalAgent:
             message = event.payload.get("message", "")
             chat_id = event.payload.get("chat_id")
 
-            logger.info(f"Processing user message: {message[:50]}...")
+            logger.info("Processing authorized user message")
 
             # Add to memory
             self.memory_manager.add_message("user", message)
@@ -459,11 +560,12 @@ class PersonalAgent:
             response = self.brain.process_event(event, agent_state, runtime_state)
 
             if response:
-                # Add response to memory
-                self.memory_manager.add_message("agent", response.response)
-
                 # Send response to user
-                self.telegram_bot.send_message(response.response, chat_id)
+                delivered = self.telegram_bot.send_message(response.response, chat_id)
+                if delivered:
+                    self.memory_manager.add_message("agent", response.response)
+                else:
+                    logger.error("Could not deliver agent response")
 
                 # Update conversation count
                 self.system_lifecycle.increment_conversation_count()
@@ -479,6 +581,7 @@ class PersonalAgent:
 
         except Exception as e:
             logger.error(f"Error handling user message: {e}", exc_info=True)
+            self.telegram_bot.send_message("处理出现错误；如涉及日程，请先查看现有任务，避免重复添加。", event.payload.get("chat_id"))
 
     def _handle_schedule_trigger(self, event: Event) -> None:
         """
@@ -494,8 +597,13 @@ class PersonalAgent:
             description = event.payload.get("description", "")
             task_time_str = event.payload.get("task_time", "")
 
+            task = self.scheduler_engine.get_task_by_id(task_id)
+            if not task or task.status != "dispatching" or not task.notification_history or task.notification_history[-1].get("event_id") != event.event_id:
+                logger.info("Skipping cancelled or stale reminder event")
+                return
+
             # Get current time
-            now = datetime.now()
+            now = datetime.now(self.scheduler_engine.timezone)
 
             logger.info(f"Schedule triggered: {description} (current time: {now.strftime('%H:%M')})")
 
@@ -509,7 +617,7 @@ Task: {description}
 Task Scheduled Time: {task_time_str}
 Current Time: {now.strftime('%Y-%m-%d %H:%M:%S')}
 
-IMPORTANT: The task is scheduled for {task_time_str}, but since this is in the notification window (30 minutes before), you are reminding the user NOW at {now.strftime('%H:%M')}.
+The reminder is being delivered now at {now.strftime('%H:%M')}. State the scheduled time accurately, including if it has already passed.
 
 {reminder_prompt_template}
 """
@@ -542,17 +650,19 @@ IMPORTANT: The task is scheduled for {task_time_str}, but since this is in the n
             if not reminder_message:
                 reminder_message = self.message_formatter.format_reminder(event.payload)
 
-            # Add to memory
-            self.memory_manager.add_message("agent", reminder_message)
-
             # Send reminder
-            self.telegram_bot.send_message(reminder_message)
-
-            # Reset inactivity timer after sending message
-            self.proactive_greeting_engine.record_activity()
+            delivered = self.telegram_bot.send_message(reminder_message)
+            if not self.scheduler_engine.record_delivery(task_id, event.event_id, delivered):
+                logger.error("Could not persist reminder delivery result for %s", task_id)
+            if delivered:
+                self.memory_manager.add_message("agent", reminder_message)
+                self.proactive_greeting_engine.record_activity()
 
         except Exception as e:
             logger.error(f"Error handling schedule trigger: {e}", exc_info=True)
+            task_id = event.payload.get("task_id")
+            if task_id:
+                self.scheduler_engine.record_delivery(task_id, event.event_id, False)
 
     def _handle_daily_reflection(self, event: Event) -> None:
         """
@@ -683,24 +793,22 @@ Minute: {current_minute}
             if not greeting_message:
                 hour = current_hour
                 if 8 <= hour < 12:
-                    greeting_message = "嘎嘎，早上好呀！今天过得怎么样？"
+                    greeting_message = "早上好，有什么需要我帮忙的吗？"
                 elif 12 <= hour < 14:
-                    greeting_message = "嘎嘎，午饭时间到！吃了吗？"
+                    greeting_message = "午间好，有什么需要我帮忙的吗？"
                 elif 14 <= hour < 18:
-                    greeting_message = "嘎嘎，下午好！工作/学习进展如何？"
+                    greeting_message = "下午好，有什么需要我帮忙的吗？"
                 elif 18 <= hour < 21:
-                    greeting_message = "嘎嘎，晚上好！一天辛苦了~"
+                    greeting_message = "晚上好，有什么需要我帮忙的吗？"
                 else:
-                    greeting_message = "嘎嘎，还没睡呢？"
-
-            # Add to memory
-            self.memory_manager.add_message("agent", greeting_message)
+                    greeting_message = "你好，有什么需要我帮忙的吗？"
 
             # Send greeting to user
-            self.telegram_bot.send_message(greeting_message)
-
-            # Reset inactivity timer after sending message
-            self.proactive_greeting_engine.record_activity()
+            if self.telegram_bot.send_message(greeting_message):
+                self.memory_manager.add_message("agent", greeting_message)
+                self.proactive_greeting_engine.record_activity()
+            else:
+                logger.error("Could not deliver proactive greeting")
 
         except Exception as e:
             logger.error(f"Error handling proactive greeting: {e}", exc_info=True)

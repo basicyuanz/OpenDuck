@@ -19,7 +19,6 @@ PROMPT_LOAD_ORDER: List[str] = [
     "communication_style.md",
     "schedule_policy.md",
     "memory_policy.md",
-    "user_profile.md",
     "guardian_rules.md"
 ]
 
@@ -75,7 +74,8 @@ class PersonaLoader:
         Returns:
             File contents as string
         """
-        filepath = self.prompts_dir / filename
+        private_path = self.prompts_dir / "private" / filename
+        filepath = private_path if private_path.is_file() else self.prompts_dir / filename
 
         try:
             with open(filepath, 'r', encoding='utf-8') as f:
@@ -97,9 +97,8 @@ class PersonaLoader:
         2. communication_style.md
         3. schedule_policy.md
         4. memory_policy.md
-        5. user_profile.md
-        6. guardian_rules.md
-        7. protocol schema (always last)
+        5. guardian_rules.md
+        6. protocol schema (always last)
 
         Returns:
             Complete assembled system prompt
@@ -148,9 +147,10 @@ class PersonaLoader:
         Returns:
             True if successful
         """
-        filepath = self.prompts_dir / filename
+        filepath = self.prompts_dir / "private" / filename
 
         try:
+            filepath.parent.mkdir(parents=True, exist_ok=True)
             with open(filepath, 'w', encoding='utf-8') as f:
                 f.write(content)
             logger.info(f"Updated prompt file: {filepath}")

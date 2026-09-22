@@ -6,6 +6,8 @@ This module manages persistent long-term memory storage.
 
 import json
 import logging
+import os
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -78,9 +80,17 @@ class LongTermMemory:
                 })
 
             # Sort by importance and keep only top items
-            memories = sorted(memories, key=lambda x: x.get("importance", 0), reverse=True)
+            memories = [item for _, item in sorted(
+                enumerate(memories),
+                key=lambda pair: (pair[1].get("importance", 0), pair[1].get("updated_at", ""), pair[0]),
+                reverse=True
+            )]
             if len(memories) > self.MAX_ITEMS:
                 memories = memories[:self.MAX_ITEMS]
+
+            if not any(mem.get("key") == key for mem in memories):
+                logger.warning("Memory was not retained because the store is full: %s", key)
+                return False
 
             self._save_memory(memories)
             logger.info(f"Added memory: {key}")
@@ -188,9 +198,32 @@ class LongTermMemory:
             True if successful
         """
         try:
+            memories = self._load_memory()
+            timestamp = datetime.now().isoformat()
             for key, value in updates.items():
-                self.add_memory(key, value)
-
+                if not isinstance(key, str) or not key.strip():
+                    return False
+                existing = next((item for item in memories if item.get("key") == key), None)
+                if existing:
+                    existing["value"] = value
+                    existing["updated_at"] = timestamp
+                else:
+                    memories.append({
+                        "key": key,
+                        "value": value,
+                        "importance": 0.5,
+                        "created_at": timestamp,
+                        "updated_at": timestamp
+                    })
+            ranked = [item for _, item in sorted(
+                enumerate(memories),
+                key=lambda pair: (pair[1].get("importance", 0), pair[1].get("updated_at", ""), pair[0]),
+                reverse=True
+            )]
+            retained = ranked[:self.MAX_ITEMS]
+            if any(not any(item.get("key") == key for item in retained) for key in updates):
+                return False
+            self._save_memory(retained)
             return True
 
         except Exception as e:
@@ -232,20 +265,22 @@ class LongTermMemory:
                 # Defensive: ensure we always return a list
                 if isinstance(data, list):
                     return data
-                else:
-                    logger.warning("Memory file format invalid, starting fresh")
-                    return []
-        except json.JSONDecodeError:
-            logger.warning("Memory file corrupted, starting fresh")
-            return []
-        except Exception as e:
-            logger.error(f"Error loading memory: {e}")
-            return []
+                if data == {}:
+                    return []  # Legacy empty initialization; no data to lose.
+                raise ValueError("Long-term memory has an unexpected schema")
+        except (json.JSONDecodeError, OSError) as e:
+            raise ValueError("Could not read long-term memory safely") from e
 
     def _save_memory(self, memories: List[Dict]) -> None:
         """Save memories to file."""
+        temporary_path = None
         try:
-            with open(self.memory_file, 'w', encoding='utf-8') as f:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.storage_path, prefix='.long-memory-', suffix='.tmp', delete=False) as f:
+                temporary_path = Path(f.name)
                 json.dump(memories, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            logger.error(f"Error saving memory: {e}", exc_info=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary_path, self.memory_file)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)

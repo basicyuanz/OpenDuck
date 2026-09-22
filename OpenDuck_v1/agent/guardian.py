@@ -64,11 +64,7 @@ class Guardian:
             is_valid, corrected = self.validate_schedule_updates(
                 response['schedule_updates']
             )
-            if not is_valid:
-                response['schedule_updates'] = corrected if corrected else []
-                if not corrected:
-                    # If we couldn't correct, reject the schedule updates entirely
-                    response['schedule_updates'] = []
+            response['schedule_updates'] = corrected or []
 
         # Validate agent state updates
         if 'agent_state_updates' in response:
@@ -119,6 +115,13 @@ class Guardian:
                 self.validation_errors.append(f"Invalid schedule action: {action}")
                 continue
 
+            if action == 'add' and ('task_time' not in update or not isinstance(update.get('description'), str) or not update['description'].strip()):
+                self.validation_errors.append("Add requires task_time and description")
+                continue
+            if action in {'update', 'delete'} and not (update.get('task_id') or update.get('description')):
+                self.validation_errors.append("Update/delete requires task_id or description")
+                continue
+
             # Validate task_time format if present
             if 'task_time' in update:
                 if not self._is_valid_datetime_format(update['task_time']):
@@ -126,16 +129,26 @@ class Guardian:
                     continue
 
             # Validate description
-            if 'description' not in update or not update['description']:
-                self.validation_errors.append("Schedule update missing description")
+            if 'description' in update and (not isinstance(update['description'], str) or not update['description'].strip()):
+                self.validation_errors.append("Invalid schedule description")
+                continue
+            if 'notify_window_minutes' in update and (
+                not isinstance(update['notify_window_minutes'], int)
+                or isinstance(update['notify_window_minutes'], bool)
+                or update['notify_window_minutes'] < 0
+            ):
+                self.validation_errors.append("Invalid notification window")
+                continue
+            if 'status' in update and update['status'] not in {'pending', 'completed', 'missed'}:
+                self.validation_errors.append("Invalid schedule status")
                 continue
 
             corrected_updates.append(update)
 
         # Check for destructive operations
-        if self._contains_destructive_operation(updates):
+        if self._contains_destructive_operation(corrected_updates):
             # Check if this would delete ALL schedules
-            if self._would_delete_all_schedules(updates):
+            if self._would_delete_all_schedules(corrected_updates):
                 self.validation_errors.append("Guardian blocked: Cannot delete all schedules at once")
                 return False, None
 

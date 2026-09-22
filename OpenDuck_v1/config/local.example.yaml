@@ -1,0 +1,17 @@
+telegram:
+  bot_token: "REPLACE_WITH_BOT_TOKEN"
+  chat_id: "123456789"
+  owner_user_id: "123456789"
+
+# To use Feishu instead, uncomment and fill in these values. Pairing is
+# completed by privately messaging the bot with the code once.
+# channel: "feishu"
+# feishu:
+#   app_id: "cli_REPLACE_WITH_APP_ID"
+#   app_secret: "REPLACE_WITH_APP_SECRET"
+#   pairing_code: "REPLACE_WITH_RANDOM_CODE"
+
+llm:
+  api_key: "REPLACE_WITH_API_KEY"
+  api_base: "https://api.deepseek.com"
+  model: "deepseek-flash"

@@ -9,9 +9,12 @@ import logging
 import os
 import threading
 import time
+import tempfile
+from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 from core.types import Event, EventType, ScheduleTask
 
@@ -50,10 +53,11 @@ class SchedulerEngine:
             "default_notify_window_minutes",
             30
         )
+        self.timezone = ZoneInfo(scheduler_config.get("timezone", "Asia/Shanghai"))
         self.schedule_file = self.storage_path / "schedule.json"
         self._running = False
         self._scheduler_thread: Optional[threading.Thread] = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._tasks: Dict[str, ScheduleTask] = {}
 
         # Ensure storage directory exists
@@ -65,42 +69,72 @@ class SchedulerEngine:
     def _initialize_schedule_file(self) -> None:
         """Initialize the schedule.json file if it doesn't exist."""
         if not self.schedule_file.exists():
-            self._save_tasks({})
+            if not self._save_tasks({}):
+                raise OSError(f"Could not initialize schedule file: {self.schedule_file}")
             logger.info(f"Created schedule file: {self.schedule_file}")
 
     def load_tasks(self) -> None:
         """Load tasks from the schedule file."""
-        try:
+        with self._lock:
             with open(self.schedule_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
+                if not isinstance(data, dict):
+                    raise ValueError("schedule.json must contain an object")
                 self._tasks = {
-                    task_id: ScheduleTask.from_dict(task_data)
+                    task_id: self._normalize_task(ScheduleTask.from_dict(task_data))
                     for task_id, task_data in data.items()
                 }
-            logger.info(f"Loaded {len(self._tasks)} schedule tasks")
-        except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse schedule file: {e}")
-            self._tasks = {}
-        except Exception as e:
-            logger.error(f"Failed to load schedule: {e}", exc_info=True)
-            self._tasks = {}
+            # An interrupted process may have saved a dispatch before delivery.
+            # Retry it after restart; the later SQLite outbox will provide stronger deduplication.
+            recovering = False
+            for task in self._tasks.values():
+                if task.status == "dispatching":
+                    task.status = "pending"
+                    recovering = True
+            if recovering and not self._save_tasks(self._tasks):
+                raise OSError("Could not persist recovered schedule tasks")
+        logger.info(f"Loaded {len(self._tasks)} schedule tasks")
 
-    def _save_tasks(self, tasks: Dict[str, ScheduleTask]) -> None:
+    def _normalize_task(self, task: ScheduleTask) -> ScheduleTask:
+        task = deepcopy(task)
+        if not isinstance(task.task_time, datetime):
+            raise ValueError("task_time must be a datetime")
+        if task.task_time.tzinfo is None:
+            task.task_time = task.task_time.replace(tzinfo=self.timezone)
+        else:
+            task.task_time = task.task_time.astimezone(self.timezone)
+        if not isinstance(task.notify_window_minutes, int) or isinstance(task.notify_window_minutes, bool) or task.notify_window_minutes < 0:
+            raise ValueError("notify_window_minutes must be a nonnegative integer")
+        if not isinstance(task.description, str) or not task.description.strip():
+            raise ValueError("description is required")
+        return task
+
+    def _save_tasks(self, tasks: Dict[str, ScheduleTask]) -> bool:
         """
         Save tasks to the schedule file.
 
         Args:
             tasks: Dictionary of tasks to save
         """
+        temporary_path = None
         try:
             data = {
                 task_id: task.to_dict()
                 for task_id, task in tasks.items()
             }
-            with open(self.schedule_file, 'w', encoding='utf-8') as f:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.storage_path, prefix='.schedule-', suffix='.tmp', delete=False) as f:
+                temporary_path = Path(f.name)
                 json.dump(data, f, indent=2, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary_path, self.schedule_file)
+            return True
         except Exception as e:
             logger.error(f"Failed to save schedule: {e}", exc_info=True)
+            return False
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
     def add_task(self, task: ScheduleTask) -> bool:
         """
@@ -117,8 +151,15 @@ class SchedulerEngine:
                 logger.warning(f"Task {task.id} already exists")
                 return False
 
-            self._tasks[task.id] = task
-            self._save_tasks(self._tasks)
+            try:
+                task = self._normalize_task(task)
+            except (ValueError, TypeError) as e:
+                logger.warning("Invalid schedule task: %s", e)
+                return False
+            updated_tasks = {**self._tasks, task.id: task}
+            if not self._save_tasks(updated_tasks):
+                return False
+            self._tasks = updated_tasks
             logger.info(f"Added task: {task.id} - {task.description}")
             return True
 
@@ -138,14 +179,28 @@ class SchedulerEngine:
                 logger.warning(f"Task {task_id} not found")
                 return False
 
-            task = self._tasks[task_id]
+            task = deepcopy(self._tasks[task_id])
+            if set(updates) - {"task_time", "description", "status", "notify_window_minutes"}:
+                return False
             for key, value in updates.items():
-                if hasattr(task, key):
-                    setattr(task, key, value)
-            task.updated_at = datetime.now()
+                if key == "task_time" and isinstance(value, str):
+                    try:
+                        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                    except ValueError:
+                        return False
+                setattr(task, key, value)
+            if task.status not in {"pending", "notified", "completed", "missed"}:
+                return False
+            try:
+                task = self._normalize_task(task)
+            except (ValueError, TypeError):
+                return False
+            task.updated_at = datetime.now(self.timezone)
 
-            self._tasks[task_id] = task
-            self._save_tasks(self._tasks)
+            updated_tasks = {**self._tasks, task_id: task}
+            if not self._save_tasks(updated_tasks):
+                return False
+            self._tasks = updated_tasks
             logger.info(f"Updated task: {task_id}")
             return True
 
@@ -164,8 +219,10 @@ class SchedulerEngine:
                 logger.warning(f"Task {task_id} not found")
                 return False
 
-            del self._tasks[task_id]
-            self._save_tasks(self._tasks)
+            updated_tasks = {key: value for key, value in self._tasks.items() if key != task_id}
+            if not self._save_tasks(updated_tasks):
+                return False
+            self._tasks = updated_tasks
             logger.info(f"Deleted task: {task_id}")
             return True
 
@@ -176,7 +233,8 @@ class SchedulerEngine:
         Returns:
             List of all tasks
         """
-        return list(self._tasks.values())
+        with self._lock:
+            return deepcopy(list(self._tasks.values()))
 
     def get_pending_tasks(self) -> List[ScheduleTask]:
         """
@@ -185,7 +243,8 @@ class SchedulerEngine:
         Returns:
             List of pending tasks
         """
-        return [task for task in self._tasks.values() if task.status == "pending"]
+        with self._lock:
+            return deepcopy([task for task in self._tasks.values() if task.status == "pending"])
 
     def get_task_by_id(self, task_id: str) -> Optional[ScheduleTask]:
         """
@@ -197,7 +256,8 @@ class SchedulerEngine:
         Returns:
             The task or None if not found
         """
-        return self._tasks.get(task_id)
+        with self._lock:
+            return deepcopy(self._tasks.get(task_id))
 
     def start(self) -> None:
         """Start the scheduler engine."""
@@ -248,24 +308,25 @@ class SchedulerEngine:
 
     def _check_schedules(self) -> None:
         """Check for schedule triggers and dispatch events."""
-        now = datetime.now()
+        now = datetime.now(self.timezone)
         logger.debug(f"Checking schedules at {now}")
-
         with self._lock:
-            tasks_to_check = [
-                (task_id, task)
-                for task_id, task in self._tasks.items()
-                if task.status == "pending"
-            ]
+            for task_id, current in list(self._tasks.items()):
+                if current.status != "pending":
+                    continue
+                task = deepcopy(current)
+                window_start = task.task_time - timedelta(minutes=task.notify_window_minutes)
+                if now < window_start:
+                    continue
+                # Keep trying an overdue reminder for 24 hours, including after a restart.
+                if now > task.task_time + timedelta(hours=24):
+                    task.status = "missed"
+                    task.updated_at = now
+                    updated_tasks = {**self._tasks, task_id: task}
+                    if self._save_tasks(updated_tasks):
+                        self._tasks = updated_tasks
+                    continue
 
-        triggered_count = 0
-        for task_id, task in tasks_to_check:
-            # Check if within notification window
-            window_start = task.task_time - timedelta(minutes=task.notify_window_minutes)
-            window_end = task.task_time
-
-            if window_start <= now <= window_end:
-                # Trigger the schedule event
                 event = Event(
                     type=EventType.SCHEDULE_TRIGGER,
                     timestamp=now,
@@ -275,39 +336,40 @@ class SchedulerEngine:
                         "task_time": task.task_time.isoformat()
                     }
                 )
-                self.event_loop.enqueue_event(event)
-
-                # Update task status to notified
-                task.status = "notified"
-                task.notification_history.append({
-                    "notified_at": now.isoformat(),
-                    "event_id": event.event_id
-                })
+                task.status = "dispatching"
                 task.updated_at = now
-                self._tasks[task_id] = task
+                task.notification_history.append({
+                    "event_id": event.event_id,
+                    "queued_at": now.isoformat(),
+                    "delivery_status": "pending"
+                })
+                updated_tasks = {**self._tasks, task_id: task}
+                if not self._save_tasks(updated_tasks):
+                    continue
+                self._tasks = updated_tasks
+                try:
+                    self.event_loop.enqueue_event(event)
+                except Exception:
+                    logger.exception("Could not enqueue schedule notification")
+                    self.record_delivery(task_id, event.event_id, False)
 
-                triggered_count += 1
-                logger.info(f"Triggered schedule: {task_id} - {task.description}")
-
-        # Check for missed tasks
-        missed_count = 0
+    def record_delivery(self, task_id: str, event_id: str, delivered: bool) -> bool:
+        """Acknowledge a dispatched reminder after the transport returns."""
         with self._lock:
-            for task_id, task in self._tasks.items():
-                if task.status == "pending" and now > task.task_time:
-                    task.status = "missed"
-                    task.updated_at = now
-                    self._tasks[task_id] = task
-                    missed_count += 1
-                    logger.warning(f"Task missed: {task_id} - {task.description}")
-
-        # Save if any changes
-        if triggered_count > 0 or missed_count > 0:
-            self._save_tasks(self._tasks)
-
-        if triggered_count > 0:
-            logger.info(f"Triggered {triggered_count} schedule tasks")
-        if missed_count > 0:
-            logger.warning(f"Marked {missed_count} tasks as missed")
+            current = self._tasks.get(task_id)
+            if current is None or current.status != "dispatching":
+                return False
+            task = deepcopy(current)
+            if not task.notification_history or task.notification_history[-1].get("event_id") != event_id:
+                return False
+            task.status = "notified" if delivered else "pending"
+            task.updated_at = datetime.now(self.timezone)
+            task.notification_history[-1]["delivery_status"] = "delivered" if delivered else "failed"
+            task.notification_history[-1]["acknowledged_at"] = task.updated_at.isoformat()
+            updated_tasks = {**self._tasks, task_id: task}
+            saved = self._save_tasks(updated_tasks)
+            self._tasks = updated_tasks
+            return saved
 
     def force_check(self) -> None:
         """Force an immediate schedule check."""

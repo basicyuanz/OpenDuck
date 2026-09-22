@@ -128,6 +128,13 @@ class ShortTermMemory:
         self._current_date = None
         logger.info("Short-term memory cleared")
 
+    def discard_last_message(self, message: ChatMessage) -> None:
+        """Roll back a newly added message when persistence fails."""
+        if self._messages and self._messages[-1] is message:
+            self._messages.pop()
+            if not self._messages:
+                self._current_date = None
+
     def is_new_day(self) -> bool:
         """
         Check if it's a new day since last message.

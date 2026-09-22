@@ -121,6 +121,7 @@ class ProactiveGreetingEngine:
 
         # Cancel any pending greeting
         self._cancel_greeting_timer()
+        self._greeting_pending = False
 
         if self._monitor_thread and self._monitor_thread.is_alive():
             self._monitor_thread.join(timeout=timeout)
@@ -138,7 +139,7 @@ class ProactiveGreetingEngine:
             # Cancel any pending greeting when there's chat activity
             self._cancel_greeting_timer()
             self._greeting_pending = False
-            print(f"[主动问候] 检测到聊天活动，重置计时器")
+            logger.debug("Chat activity reset proactive greeting timer")
 
     # Alias for backward compatibility
     def record_user_message(self) -> None:
@@ -171,17 +172,17 @@ class ProactiveGreetingEngine:
             now = datetime.now()
             inactive_minutes = (now - self._last_user_message_time).total_seconds() / 60
 
-            print(f"[主动问候] 检查不活跃时间: {inactive_minutes:.1f} 分钟 (阈值: {self.INACTIVITY_MINUTES} 分钟)")
+            logger.debug("Inactivity: %.1f minutes", inactive_minutes)
 
             if inactive_minutes >= self.INACTIVITY_MINUTES:
                 # User has been inactive long enough
                 # Check quiet hours
                 if self._is_in_quiet_hours(now):
-                    print(f"[主动问候] 处于静默期 (0:00-8:00)，等待中...")
+                    logger.debug("Quiet hours; deferring proactive greeting")
                     # Schedule a check for when quiet hours end
                     self._schedule_quiet_hours_check(now)
                 else:
-                    print(f"[主动问候] 用户已不活跃 {inactive_minutes:.1f} 分钟，调度问候...")
+                    logger.info("Scheduling proactive greeting after inactivity")
                     # Schedule greeting with random delay
                     self._schedule_greeting()
 
@@ -226,7 +227,9 @@ class ProactiveGreetingEngine:
 
         Note: This method is called from _check_inactivity which already holds the lock.
         """
-        # Calculate seconds until quiet hours end (8:00)
+        if self._greeting_pending:
+            return
+        # Calculate seconds until quiet hours end.
         next_8am = now.replace(hour=self.QUIET_HOURS_END, minute=0, second=0, microsecond=0)
         if now.hour >= self.QUIET_HOURS_END:
             # After 8am today, check tomorrow
@@ -237,6 +240,7 @@ class ProactiveGreetingEngine:
         logger.debug(f"Scheduling quiet hours check in {delay_seconds/60:.1f} minutes")
 
         # Note: Do NOT acquire lock here - it's already held by caller
+        self._greeting_pending = True
         self._greeting_timer = threading.Timer(
             delay_seconds,
             self._quiet_hours_ended
@@ -260,15 +264,16 @@ class ProactiveGreetingEngine:
             self._greeting_timer = None
 
         now = datetime.now()
-        print(f"[主动问候] 检查触发... 当前时间 {now.strftime('%H:%M')}")
+        logger.debug("Checking proactive greeting trigger")
 
         # Final quiet hours check before sending
         if self._is_in_quiet_hours(now):
-            print(f"[主动问候] 处于静默期 (0:00-8:00)，取消问候")
-            self._schedule_quiet_hours_check(now)
+            logger.debug("Quiet hours; greeting deferred")
+            with self._lock:
+                self._schedule_quiet_hours_check(now)
             return
 
-        print(f"[主动问候] 准备发送问候消息...")
+        logger.info("Queueing proactive greeting")
         logger.info("Triggering proactive greeting")
 
         # Create the greeting event

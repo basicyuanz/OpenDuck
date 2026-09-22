@@ -54,7 +54,11 @@ class MemoryManager:
         message = self.short_term.add_message(sender, content)
 
         # Persist to chat history
-        self._append_to_chat_history(message)
+        try:
+            self._append_to_chat_history(message)
+        except Exception:
+            self.short_term.discard_last_message(message)
+            raise
 
         return message
 
@@ -79,6 +83,23 @@ class MemoryManager:
         """
         messages = self.short_term.get_today_messages()
         return [msg.to_dict() for msg in messages]
+
+    def get_messages_for_date(self, target_date) -> List[Dict]:
+        """Read a complete calendar day's messages from persisted history."""
+        date_text = target_date.isoformat() if hasattr(target_date, "isoformat") else str(target_date)
+        messages = []
+        try:
+            with open(self.chat_history_file, 'r', encoding='utf-8') as history:
+                for line_number, line in enumerate(history, 1):
+                    try:
+                        message = json.loads(line)
+                        if isinstance(message, dict) and message.get("timestamp", "")[:10] == date_text:
+                            messages.append(message)
+                    except json.JSONDecodeError:
+                        logger.warning("Skipping malformed chat history line %s", line_number)
+        except FileNotFoundError:
+            pass
+        return messages
 
     def search_chat_history(self, keyword: str, limit: int = 50) -> List[Dict]:
         """
@@ -123,6 +144,10 @@ class MemoryManager:
             True if successful
         """
         return self.long_term.update_memory(updates)
+
+    def save_to_long_memory(self, key: str, value: Any, importance: float = 0.5) -> bool:
+        """Persist one long-term memory through the shared schema."""
+        return self.long_term.add_memory(key, value, importance)
 
     def recall(self, key: str) -> Optional[Any]:
         """
@@ -208,8 +233,5 @@ class MemoryManager:
         Args:
             message: ChatMessage to append
         """
-        try:
-            with open(self.chat_history_file, 'a', encoding='utf-8') as f:
-                f.write(json.dumps(message.to_dict(), ensure_ascii=False) + "\n")
-        except Exception as e:
-            logger.error(f"Error appending to chat history: {e}", exc_info=True)
+        with open(self.chat_history_file, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(message.to_dict(), ensure_ascii=False) + "\n")

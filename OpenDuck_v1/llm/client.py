@@ -4,12 +4,12 @@ llm/client.py - LLM client for API calls.
 This module handles communication with LLM APIs.
 """
 
-import json
 import logging
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,7 @@ class LLMClient:
         self.model = config.get("model", "gpt-4")
         self.temperature = config.get("temperature", 0.7)
         self.max_tokens = config.get("max_tokens", 2000)
+        self.thinking = config.get("thinking")
 
         # Stats
         self.total_calls = 0
@@ -39,7 +40,7 @@ class LLMClient:
         self.total_time_ms = 0
 
         # Health log
-        self.health_log_path = Path("logs/health.log")
+        self.health_log_path = Path(config.get("health_log_path", Path(__file__).parent.parent / "logs/health.log"))
         self.health_log_path.parent.mkdir(parents=True, exist_ok=True)
 
     def chat(
@@ -121,7 +122,7 @@ class LLMClient:
                 }
             else:
                 # OpenAI-compatible format
-                url = f"{self.api_base}/chat/completions"
+                url = f"{self.api_base.rstrip('/')}/chat/completions"
                 headers = {
                     "Content-Type": "application/json",
                     "Authorization": f"Bearer {self.api_key}"
@@ -132,6 +133,8 @@ class LLMClient:
                     "temperature": temperature if temperature is not None else self.temperature,
                     "max_tokens": max_tokens if max_tokens is not None else self.max_tokens
                 }
+                if urlparse(self.api_base).hostname == "api.deepseek.com" and self.thinking in ("enabled", "disabled"):
+                    payload["thinking"] = {"type": self.thinking}
 
             response = requests.post(
                 url,
@@ -169,34 +172,16 @@ class LLMClient:
                 return content
 
             # Log the full response for debugging
-            logger.error(f"Unexpected response format: {data}")
+            logger.error("Unexpected LLM response format")
             return None
 
         except ImportError:
-            # Fallback for demo/testing
-            logger.warning("requests library not available, using mock response")
-            return self._mock_response()
+            logger.error("requests library is required for LLM calls")
+            return None
 
         except Exception as e:
             logger.error(f"API request failed: {e}", exc_info=True)
-            return self._mock_response()
-
-    def _mock_response(self) -> str:
-        """
-        Generate a mock response for testing.
-
-        Returns:
-            Mock JSON response
-        """
-        return json.dumps({
-            "intent": "chat",
-            "confidence": 0.9,
-            "response": "This is a mock response since the LLM API is not available.",
-            "memory_updates": {},
-            "schedule_updates": [],
-            "agent_state_updates": {},
-            "reflection_required": False
-        })
+            return None
 
     def _log_health(self, elapsed_ms: float, response: str) -> None:
         """

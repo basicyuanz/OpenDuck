@@ -32,7 +32,7 @@ class TelegramBot:
         self.config = config
         self.bot_token = config.get("bot_token", "")
         self.chat_id = config.get("chat_id", "")
-        self._bot = None
+        self.owner_user_id = str(config.get("owner_user_id") or self.chat_id)
         self._running = False
         self._polling_thread = None
         self._last_update_id = 0
@@ -44,17 +44,14 @@ class TelegramBot:
         Returns:
             True if successful
         """
-        if not self.bot_token:
-            logger.warning("No bot token configured")
+        if not isinstance(self.bot_token, str) or not self.bot_token.strip() or self.bot_token.startswith(("Your_", "REPLACE_WITH")):
+            logger.error("A Telegram bot token is required")
+            return False
+        if not str(self.chat_id).lstrip("-").isdigit() or not self.owner_user_id.isdigit():
+            logger.error("Numeric chat_id and owner_user_id are required")
             return False
 
         try:
-            from telegram import Bot
-            from telegram.error import TelegramError
-
-            # Create bot instance (sync wrapper)
-            self._bot = Bot(token=self.bot_token)
-
             # Test connection
             asyncio.run(self._test_connection())
 
@@ -71,20 +68,30 @@ class TelegramBot:
 
     async def _test_connection(self) -> None:
         """Test bot connection."""
-        me = await self._bot.get_me()
+        from telegram import Bot
+        async with Bot(token=self.bot_token) as bot:
+            me = await bot.get_me()
         logger.info(f"Bot connected: @{me.username}")
 
-    def start_polling(self) -> None:
+    def start_polling(self) -> bool:
         """Start polling for messages in background thread."""
         if not self._running:
             logger.warning("Bot not initialized")
-            return
+            return False
+
+        try:
+            # A short poll detects webhook conflicts and permission failures now.
+            asyncio.run(self._fetch_updates(timeout=0))
+        except Exception as e:
+            logger.error("Telegram polling preflight failed: %s", e)
+            return False
 
         logger.info("Starting message polling...")
 
         # Start polling in background thread
         self._polling_thread = Thread(target=self._polling_loop, daemon=True)
         self._polling_thread.start()
+        return self._polling_thread.is_alive()
 
     def _polling_loop(self) -> None:
         """Polling loop to receive messages."""
@@ -97,20 +104,18 @@ class TelegramBot:
             try:
                 loop.run_until_complete(self._fetch_updates())
             except Exception as e:
-                logger.debug(f"Polling: {e}")
+                logger.warning("Telegram polling failed: %s", e)
 
             time.sleep(1)
 
         loop.close()
 
-    async def _fetch_updates(self) -> None:
+    async def _fetch_updates(self, timeout: int = 10) -> None:
         """Fetch updates from Telegram."""
-        try:
-            from telegram import Bot
-            bot = Bot(token=self.bot_token)
-
+        from telegram import Bot
+        async with Bot(token=self.bot_token) as bot:
             updates = await bot.get_updates(
-                timeout=10,
+                timeout=timeout,
                 offset=self._last_update_id + 1
             )
 
@@ -123,9 +128,6 @@ class TelegramBot:
                     })
 
                 self._last_update_id = update.update_id
-
-        except Exception as e:
-            logger.debug(f"Fetch updates: {e}")
 
     def handle_message(self, message_data: Dict[str, Any]) -> None:
         """
@@ -140,7 +142,14 @@ class TelegramBot:
             user_id = message_data.get("from", {}).get("id", "unknown")
             chat_id = message_data.get("chat", {}).get("id", "unknown")
 
-            logger.info(f"Received message from {user_id}: {message_text[:50]}...")
+            if str(user_id) != self.owner_user_id or str(chat_id) != str(self.chat_id):
+                logger.warning("Rejected Telegram message from unauthorized sender/chat")
+                return
+            if not isinstance(message_text, str) or not message_text.strip() or len(message_text) > 4096:
+                logger.warning("Rejected empty or oversized Telegram message")
+                return
+
+            logger.info("Received authorized Telegram message")
 
             # Create event
             event = Event(
@@ -175,16 +184,19 @@ class TelegramBot:
         if not target_chat_id:
             logger.warning("No chat ID configured")
             return False
+        if not isinstance(text, str) or not text:
+            logger.warning("Cannot send an empty Telegram message")
+            return False
 
         try:
-            if self._bot:
+            if self._running:
                 # Run async send in sync context
                 asyncio.run(self._async_send_message(target_chat_id, text))
                 logger.info(f"Sent message to {target_chat_id}")
                 return True
             else:
-                logger.info(f"[Mock] Would send: {text[:100]}...")
-                return True
+                logger.error("Telegram bot is not initialized; message was not sent")
+                return False
 
         except Exception as e:
             logger.error(f"Error sending message: {e}", exc_info=True)
@@ -193,12 +205,10 @@ class TelegramBot:
     async def _async_send_message(self, chat_id: str, text: str) -> None:
         """Async helper to send message."""
         from telegram import Bot
-        bot = Bot(token=self.bot_token)
-        await bot.send_message(
-            chat_id=chat_id,
-            text=text,
-            parse_mode="Markdown"
-        )
+        async with Bot(token=self.bot_token) as bot:
+            # Plain text avoids Telegram Markdown parse failures on model output.
+            for start in range(0, len(text), 4096):
+                await bot.send_message(chat_id=chat_id, text=text[start:start + 4096])
 
     def stop(self) -> None:
         """Stop the bot."""

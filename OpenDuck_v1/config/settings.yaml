@@ -2,16 +2,21 @@
 # NOTE: Sensitive values should be stored in config/local.yaml or environment variables
 # Do NOT commit sensitive values to version control
 
+# Select telegram or feishu. Override in config/local.yaml for a private setup.
+channel: "telegram"
+
 # Telegram Bot Configuration
 telegram:
   bot_token: "Your_Bot_Token"  # Get from @BotFather, put in local.yaml or env var
   chat_id: "Your_Chat_ID"      # Get from @userinfobot
+  # owner_user_id: "Your_User_ID"  # Required when chat_id is a group ID
 
 # LLM Configuration
 llm:
-  api_key: "Your_API_Key"  # Put in local.yaml or env var API_KEY
-  api_base: "Your_API_Base"  #  API endpoint
-  model: "Your_Model"  # e.g., gpt-4, gpt-3.5-turbo
+  api_key: "Your_API_Key"  # Put in local.yaml or DEEPSEEK_API_KEY
+  api_base: "https://api.deepseek.com"
+  model: "deepseek-flash"
+  thinking: "disabled"  # Keep short structured agent replies within max_tokens
   temperature: 0.7
   max_tokens: 2000
 
@@ -21,6 +26,7 @@ storage:
 
 # Scheduler Configuration
 scheduler:
+  timezone: "Asia/Shanghai"
   check_interval_minutes: 1
   default_notify_window_minutes: 2
 

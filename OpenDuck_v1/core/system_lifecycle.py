@@ -6,6 +6,8 @@ This module handles system startup, resume, and shutdown operations.
 
 import json
 import logging
+import os
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, Optional
@@ -57,39 +59,41 @@ class SystemLifecycle:
 
     def _load_runtime_state(self) -> RuntimeState:
         """Load runtime state from file."""
+        with open(self.runtime_file, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("runtime_state.json must contain an object")
+        return RuntimeState.from_dict(data)
+
+    @staticmethod
+    def _atomic_save(path: Path, data: Dict) -> None:
+        temporary_path = None
         try:
-            with open(self.runtime_file, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                return RuntimeState.from_dict(data)
-        except Exception as e:
-            logger.error(f"Failed to load runtime state: {e}", exc_info=True)
-            return RuntimeState()
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, prefix=f'.{path.stem}-', suffix='.tmp', delete=False) as f:
+                temporary_path = Path(f.name)
+                json.dump(data, f, indent=2, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary_path, path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
     def _save_runtime_state(self, state: RuntimeState) -> None:
         """Save runtime state to file."""
-        try:
-            with open(self.runtime_file, 'w', encoding='utf-8') as f:
-                json.dump(state.to_dict(), f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            logger.error(f"Failed to save runtime state: {e}", exc_info=True)
+        self._atomic_save(self.runtime_file, state.to_dict())
 
     def _load_agent_state(self) -> AgentState:
         """Load agent state from file."""
-        try:
-            with open(self.agent_state_file, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                return AgentState.from_dict(data)
-        except Exception as e:
-            logger.error(f"Failed to load agent state: {e}", exc_info=True)
-            return AgentState()
+        with open(self.agent_state_file, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("agent_state.json must contain an object")
+        return AgentState.from_dict(data)
 
     def _save_agent_state(self, state: AgentState) -> None:
         """Save agent state to file."""
-        try:
-            with open(self.agent_state_file, 'w', encoding='utf-8') as f:
-                json.dump(state.to_dict(), f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            logger.error(f"Failed to save agent state: {e}", exc_info=True)
+        self._atomic_save(self.agent_state_file, state.to_dict())
 
     def start_system(self) -> Dict:
         """
@@ -132,11 +136,11 @@ class SystemLifecycle:
             }
         )
 
-        # Enqueue the resume event
-        self.event_loop.enqueue_event(resume_event)
-
         # Save updated runtime state
         self._save_runtime_state(self.runtime_state)
+
+        # Enqueue only after startup state is durable.
+        self.event_loop.enqueue_event(resume_event)
 
         logger.info(f"System started (startup #{self.runtime_state.startup_count})")
 

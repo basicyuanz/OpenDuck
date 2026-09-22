@@ -66,6 +66,12 @@ Consider:
                 with open(prompt_file, 'r', encoding='utf-8') as f:
                     self._loaded_prompts[prompt_name] = f.read()
 
+            private_dir = self.prompts_dir / "private"
+            if private_dir.is_dir():
+                for prompt_file in private_dir.glob("*.md"):
+                    with open(prompt_file, 'r', encoding='utf-8') as f:
+                        self._loaded_prompts[prompt_file.stem] = f.read()
+
             logger.info(f"Loaded {len(self._loaded_prompts)} prompts from {self.prompts_dir}")
 
         except Exception as e:
@@ -115,7 +121,8 @@ Consider:
             return False
 
         try:
-            prompt_file = self.prompts_dir / f"{name}.txt"
+            prompt_file = self.prompts_dir / "private" / f"{name}.md"
+            prompt_file.parent.mkdir(parents=True, exist_ok=True)
             with open(prompt_file, 'w', encoding='utf-8') as f:
                 f.write(self._loaded_prompts[name])
             logger.info(f"Saved prompt to {prompt_file}")

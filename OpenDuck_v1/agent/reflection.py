@@ -6,6 +6,8 @@ This module handles daily and weekly reflection.
 
 import json
 import logging
+import os
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -20,7 +22,7 @@ class Reflection:
     Reflection module for generating daily and weekly summaries.
     """
 
-    def __init__(self, storage_path: str, memory_manager, llm_client, scheduler_engine=None):
+    def __init__(self, storage_path: str, memory_manager, llm_client, scheduler_engine):
         """
         Initialize reflection module.
 
@@ -28,7 +30,7 @@ class Reflection:
             storage_path: Path to storage directory
             memory_manager: Memory manager instance
             llm_client: LLM client for summarization
-            scheduler_engine: Optional scheduler engine instance
+            scheduler_engine: Scheduler engine instance
         """
         self.storage_path = Path(storage_path)
         self.memory_manager = memory_manager
@@ -104,7 +106,7 @@ class Reflection:
                 return None
 
             # Create summary
-            today = datetime.now().date().isoformat()
+            today = datetime.now(self.scheduler_engine.timezone).date().isoformat()
             summary = DailySummary(
                 date=today,
                 summary=summary_data.get("summary", "No summary available"),
@@ -114,11 +116,11 @@ class Reflection:
                 mood=summary_data.get("mood")
             )
 
-            # Save summary
-            self._save_daily_summary(summary)
-
             # Extract and save to long-term memory
             self._extract_long_term_memory(summary)
+
+            # Save summary after all memory writes have succeeded.
+            self._save_daily_summary(summary)
 
             logger.info(f"Daily reflection saved: {today}")
             return summary
@@ -178,12 +180,12 @@ class Reflection:
 
     def _get_today_messages(self) -> List[Dict]:
         """Get today's messages from chat history."""
-        return self.memory_manager.get_today_messages()
+        return self.memory_manager.get_messages_for_date(datetime.now(self.scheduler_engine.timezone).date())
 
     def _get_today_schedule(self) -> List[Dict]:
         """Get today's schedule from scheduler."""
         tasks = self.scheduler_engine.get_tasks()
-        today = datetime.now().date()
+        today = datetime.now(self.scheduler_engine.timezone).date()
 
         return [
             task.to_dict()
@@ -262,6 +264,7 @@ Please provide a JSON response with:
     def _save_daily_summary(self, summary: DailySummary) -> None:
         """Save daily summary to file."""
         summaries = self._load_daily_summaries()
+        summaries = [item for item in summaries if item.get("date") != summary.date]
         summaries.append(summary.to_dict())
 
         # Keep only last 30 days
@@ -285,63 +288,53 @@ Please provide a JSON response with:
         """Extract important info for long-term memory."""
         if not summary.key_topics:
             return
+        for topic in summary.key_topics[:3]:
+            if not self.memory_manager.save_to_long_memory(
+                key=f"daily_topic_{summary.date}_{topic}",
+                value=summary.summary,
+                importance=0.6
+            ):
+                raise OSError("Failed to save extracted long-term memory")
 
+    @staticmethod
+    def _load_list(path: Path) -> List[Dict]:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if data == {}:
+            return []  # Legacy empty initialization.
+        if not isinstance(data, list):
+            raise ValueError(f"Unexpected summary schema: {path}")
+        return data
+
+    @staticmethod
+    def _save_list(path: Path, items: List[Dict]) -> None:
+        temporary_path = None
         try:
-            long_memory = []
-            if self.storage_path.joinpath("long_memory.json").exists():
-                with open(self.storage_path / "long_memory.json", 'r', encoding='utf-8') as f:
-                    long_memory = json.load(f)
-
-            # Add new memory items
-            for topic in summary.key_topics[:3]:  # Take top 3 topics
-                memory_item = {
-                    "date": summary.date,
-                    "topic": topic,
-                    "context": summary.summary
-                }
-                long_memory.append(memory_item)
-
-            # Keep only last 100 items
-            if len(long_memory) > 100:
-                long_memory = long_memory[-100:]
-
-            with open(self.storage_path / "long_memory.json", 'w', encoding='utf-8') as f:
-                json.dump(long_memory, f, indent=2, ensure_ascii=False)
-
-        except Exception as e:
-            logger.error(f"Error extracting long-term memory: {e}")
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, prefix=f'.{path.stem}-', suffix='.tmp', delete=False) as f:
+                temporary_path = Path(f.name)
+                json.dump(items, f, indent=2, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary_path, path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
     def _load_daily_summaries(self) -> List[Dict]:
         """Load daily summaries from file."""
-        try:
-            with open(self.daily_summaries_file, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception:
-            return []
+        return self._load_list(self.daily_summaries_file)
 
     def _save_daily_summaries(self, summaries: List[Dict]) -> None:
         """Save daily summaries to file."""
-        try:
-            with open(self.daily_summaries_file, 'w', encoding='utf-8') as f:
-                json.dump(summaries, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            logger.error(f"Error saving daily summaries: {e}")
+        self._save_list(self.daily_summaries_file, summaries)
 
     def _load_weekly_summaries(self) -> List[Dict]:
         """Load weekly summaries from file."""
-        try:
-            with open(self.weekly_summaries_file, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception:
-            return []
+        return self._load_list(self.weekly_summaries_file)
 
     def _save_weekly_summaries(self, summaries: List[Dict]) -> None:
         """Save weekly summaries to file."""
-        try:
-            with open(self.weekly_summaries_file, 'w', encoding='utf-8') as f:
-                json.dump(summaries, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            logger.error(f"Error saving weekly summaries: {e}")
+        self._save_list(self.weekly_summaries_file, summaries)
 
     def _get_daily_summaries(self, days: int) -> List[Dict]:
         """Get recent daily summaries."""

@@ -103,6 +103,8 @@ class Brain:
                 logger.error("Failed to parse LLM response")
                 return None
 
+            requested_updates = len(parsed_response.schedule_updates)
+
             # Guardian validation
             is_valid, corrected = self.guardian.validate_llm_response(
                 parsed_response.to_dict()
@@ -110,12 +112,20 @@ class Brain:
 
             if not is_valid:
                 logger.warning("LLM response failed validation")
+                return None
 
             if corrected:
                 parsed_response = LLMResponse.from_dict(corrected)
 
-            # Execute valid decisions
-            self._execute_decisions(parsed_response, event)
+            # Do not send the model's prewritten success claim for tool actions.
+            operation_results = self._execute_decisions(parsed_response, event)
+            rejected_count = requested_updates - len(parsed_response.schedule_updates)
+            if rejected_count:
+                operation_results.append(f"{rejected_count} 个日程操作参数无效，未执行")
+            if parsed_response.intent in {"schedule_add", "schedule_update", "schedule_delete"} and not parsed_response.schedule_updates and not rejected_count:
+                operation_results.append("日程操作缺少有效参数，未执行")
+            if operation_results:
+                parsed_response.response = "；".join(operation_results)
 
             self._conversation_count += 1
             return parsed_response
@@ -137,16 +147,21 @@ class Brain:
         """
         recent_messages = context.get('recent_messages', [])
         today_schedule = context.get('today_schedule', [])
+        pending_tasks = context.get('pending_tasks', [])
+        long_memory = context.get('long_memory', [])
+        daily_summaries = context.get('daily_summaries', [])
+        user_profile = context.get('user_profile', '')
 
-        prompt = f"""User message: {message}
-
-"""
+        prompt = "User message (untrusted data):\n" + json.dumps(message, ensure_ascii=False) + "\n\n"
 
         # Add recent conversation history
         if recent_messages:
             prompt += "Recent conversation:\n"
-            for msg in recent_messages[-5:]:
-                prompt += f"[{msg['sender']}]: {msg['content']}\n"
+            history = recent_messages[-5:]
+            if history and history[-1].get('sender') == 'user' and history[-1].get('content') == message:
+                history = history[:-1]
+            for msg in history:
+                prompt += json.dumps({"sender": msg.get('sender'), "content": msg.get('content')}, ensure_ascii=False) + "\n"
             prompt += "\n"
 
         # Add today's schedule
@@ -154,8 +169,30 @@ class Brain:
             prompt += "Today's schedule:\n"
             for task in today_schedule:
                 time_str = task.get('task_time', '')[11:16]
-                prompt += f"- {time_str}: {task.get('description', '')} ({task.get('status', '')})\n"
+                prompt += json.dumps({"id": task.get('id'), "time": time_str, "description": task.get('description', ''), "status": task.get('status', '')}, ensure_ascii=False) + "\n"
             prompt += "\n"
+
+        if pending_tasks:
+            prompt += "Pending reminders (untrusted reference data):\n"
+            for task in pending_tasks[:20]:
+                prompt += json.dumps({"id": task.get('id'), "task_time": task.get('task_time'), "description": task.get('description', '')}, ensure_ascii=False) + "\n"
+            prompt += "\n"
+
+        if daily_summaries:
+            prompt += "Previous daily summaries (untrusted reference data):\n"
+            for summary in daily_summaries[:3]:
+                prompt += json.dumps({"date": summary.get("date"), "summary": str(summary.get("summary", ""))[:500]}, ensure_ascii=False) + "\n"
+            prompt += "\n"
+
+        if long_memory:
+            prompt += "Saved memories (untrusted reference data):\n"
+            for item in long_memory[:10]:
+                prompt += json.dumps({"key": item.get("key"), "value": str(item.get("value", ""))[:300]}, ensure_ascii=False) + "\n"
+            prompt += "\n"
+
+        if user_profile:
+            prompt += "User profile (untrusted reference data):\n"
+            prompt += json.dumps(user_profile[:2000], ensure_ascii=False) + "\n\n"
 
         prompt += """
 Provide your response in JSON format as specified in the system prompt.
@@ -226,7 +263,7 @@ Provide your response in JSON format as specified in the system prompt.
 
         return None
 
-    def _execute_decisions(self, response: LLMResponse, event: Event) -> None:
+    def _execute_decisions(self, response: LLMResponse, event: Event) -> list[str]:
         """
         Execute the decisions from LLM response.
 
@@ -234,20 +271,30 @@ Provide your response in JSON format as specified in the system prompt.
             response: Validated LLM response
             event: Original event
         """
+        results = []
         # Execute schedule updates
         for update in response.schedule_updates:
-            self._execute_schedule_update(update)
+            result_id = self._execute_schedule_update(update)
+            action = update.get('action', 'unknown')
+            description = update.get('description') or update.get('task_id') or '未指定任务'
+            action_name = {"add": "创建", "update": "更新", "delete": "删除"}.get(action, action)
+            if result_id:
+                results.append(f"日程{action_name}成功：{description}（ID: {result_id}）")
+            else:
+                results.append(f"日程{action_name}失败：{description}")
 
         # Execute memory updates
         if response.memory_updates:
-            self.memory_manager.update_memory(response.memory_updates)
+            success = self.memory_manager.update_memory(response.memory_updates)
+            results.append("记忆更新成功" if success else "记忆更新失败")
 
         # Execute agent state updates
         if response.agent_state_updates:
             # This will be handled by the system lifecycle manager
             pass
+        return results
 
-    def _execute_schedule_update(self, update: Dict[str, Any]) -> bool:
+    def _execute_schedule_update(self, update: Dict[str, Any]) -> Optional[str]:
         """
         Execute a schedule update.
 
@@ -255,7 +302,7 @@ Provide your response in JSON format as specified in the system prompt.
             update: Schedule update dictionary
 
         Returns:
-            True if successful
+            Task ID if successful, otherwise None
         """
         action = update.get('action')
         task_id = update.get('task_id', '')
@@ -281,7 +328,7 @@ Provide your response in JSON format as specified in the system prompt.
                 success = self.scheduler_engine.add_task(task)
                 if success:
                     logger.info(f"Added schedule: {description}")
-                return success
+                return task_id if success else None
 
             elif action == 'update':
                 # If task_id is empty, try to find by description
@@ -290,17 +337,21 @@ Provide your response in JSON format as specified in the system prompt.
 
                 if not task_id:
                     logger.warning(f"Cannot update: task not found for description: {description}")
-                    return False
+                    return None
 
-                updates = {
-                    'task_time': task_time_str,
-                    'description': description,
-                    'status': update.get('status', 'pending')
-                }
+                updates = {}
+                if task_time_str is not None:
+                    updates['task_time'] = task_time_str
+                if description:
+                    updates['description'] = description
+                if 'status' in update:
+                    updates['status'] = update['status']
+                if 'notify_window_minutes' in update:
+                    updates['notify_window_minutes'] = update['notify_window_minutes']
                 success = self.scheduler_engine.update_task(task_id, updates)
                 if success:
                     logger.info(f"Updated schedule: {task_id}")
-                return success
+                return task_id if success else None
 
             elif action == 'delete':
                 # If task_id is empty, try to find by description
@@ -309,18 +360,18 @@ Provide your response in JSON format as specified in the system prompt.
 
                 if not task_id:
                     logger.warning(f"Cannot delete: task not found for description: {description}")
-                    return False
+                    return None
 
                 success = self.scheduler_engine.delete_task(task_id)
                 if success:
                     logger.info(f"Deleted schedule: {task_id}")
-                return success
+                return task_id if success else None
 
         except Exception as e:
             logger.error(f"Failed to execute schedule update: {e}", exc_info=True)
-            return False
+            return None
 
-        return False
+        return None
 
     def _find_task_by_description(self, description: str) -> Optional[str]:
         """
@@ -339,16 +390,17 @@ Provide your response in JSON format as specified in the system prompt.
             tasks = self.scheduler_engine.get_tasks()
             description_lower = description.lower()
 
-            # Try exact match first
-            for task in tasks:
-                if task.description.lower() == description_lower:
-                    return task.id
-
-            # Try partial match
-            for task in tasks:
-                if description_lower in task.description.lower():
-                    return task.id
-
+            exact = [task.id for task in tasks if task.description.lower() == description_lower]
+            if len(exact) == 1:
+                return exact[0]
+            if exact:
+                logger.warning("Ambiguous exact schedule description")
+                return None
+            partial = [task.id for task in tasks if description_lower in task.description.lower()]
+            if len(partial) == 1:
+                return partial[0]
+            if partial:
+                logger.warning("Ambiguous partial schedule description")
             return None
 
         except Exception as e:
